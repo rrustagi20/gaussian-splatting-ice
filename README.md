@@ -59,6 +59,12 @@ pip install submodules/diff-gaussian-rasterization
 pip install submodules/simple-knn
 pip install submodules/fused-ssim
 ```
+4. Install dependencies
+```bash
+conda install conda-forge::colmap
+conda install conda-forge::ffmpeg #if already not installed
+conda install -c conda-forge imagemagick
+```
 
 
 
