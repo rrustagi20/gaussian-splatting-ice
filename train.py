@@ -12,11 +12,11 @@
 import os
 import torch
 from random import randint
-from utils.loss_utils import l1_loss, ssim
+from utils.loss_utils import l1_loss, ssim, l1_loss_map
 from gaussian_renderer import render, network_gui
 import sys
 from scene import Scene, GaussianModel
-from utils.general_utils import safe_state, get_expon_lr_func
+from utils.general_utils import safe_state, get_expon_lr_func, get_gradient_based_lambda_map
 import uuid
 from tqdm import tqdm
 from utils.image_utils import psnr
@@ -117,13 +117,36 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
         # Loss
         gt_image = viewpoint_cam.original_image.cuda()
-        Ll1 = l1_loss(image, gt_image)
-        if FUSED_SSIM_AVAILABLE:
-            ssim_value = fused_ssim(image.unsqueeze(0), gt_image.unsqueeze(0))
-        else:
-            ssim_value = ssim(image, gt_image)
 
-        loss = (1.0 - opt.lambda_dssim) * Ll1 + opt.lambda_dssim * (1.0 - ssim_value)
+        # Spatially varying loss
+        spatial_lambda = get_gradient_based_lambda_map(gt_image)
+        
+        l1_map = l1_loss_map(image, gt_image)
+        Ll1 = l1_map.mean() # For logging
+
+        if FUSED_SSIM_AVAILABLE:
+            # Note: Fused SSIM does not support returning a map.
+            # Falling back to the standard SSIM for spatial loss.
+            # A scalar ssim_value is still computed for the original loss logic path if needed.
+            ssim_value = fused_ssim(image.unsqueeze(0), gt_image.unsqueeze(0))
+            ssim_map = ssim(image, gt_image, return_map=True)
+        else:
+            ssim_map = ssim(image, gt_image, return_map=True)
+            ssim_value = ssim_map.mean()
+        
+        # The SSIM map has 3 channels, we average them.
+        dssim_map = 1.0 - ssim_map.mean(dim=0)
+
+        # The L1 map also has 3 channels, average them.
+        l1_map_mono = l1_map.mean(dim=0)
+        
+        # Spatially weighted combination of L1 and dSSIM
+        loss_map = (1.0 - spatial_lambda) * l1_map_mono + spatial_lambda * dssim_map
+        loss = loss_map.mean()
+
+        if iteration % 200 == 0: # Print every 200 iterations for debugging
+            print(f"\n[DEBUG ITER {iteration}] Lambda Stats: min={spatial_lambda.min():.3f}, max={spatial_lambda.max():.3f}, mean={spatial_lambda.mean():.3f}")
+            print(f"[DEBUG ITER {iteration}] Loss Stats: L1={l1_map_mono.mean():.5f}, dSSIM={dssim_map.mean():.5f}, Total={loss.item():.5f}")
 
         # Depth regularization
         Ll1depth_pure = 0.0
@@ -132,7 +155,19 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             mono_invdepth = viewpoint_cam.invdepthmap.cuda()
             depth_mask = viewpoint_cam.depth_mask.cuda()
 
-            Ll1depth_pure = torch.abs((invDepth  - mono_invdepth) * depth_mask).mean()
+            # The user wants to play with this.
+            # This is where the regularization is.
+            # Ll1depth_pure = torch.abs((invDepth  - mono_invdepth) * depth_mask).mean()
+
+            # Instead of a single regularization parameter, we can have a map.
+            # Here is an example of a spatial weight map.
+            # The user can define their own function in utils/general_utils.py
+            spatial_weight_map = get_spatial_weight_map(viewpoint_cam.image_height, viewpoint_cam.image_width, device="cuda")
+            
+            # Spatially varying regularization
+            Ll1depth_pure_map = torch.abs((invDepth - mono_invdepth) * depth_mask)
+            Ll1depth_pure = (Ll1depth_pure_map * spatial_weight_map).mean()
+
             Ll1depth = depth_l1_weight(iteration) * Ll1depth_pure 
             loss += Ll1depth
             Ll1depth = Ll1depth.item()

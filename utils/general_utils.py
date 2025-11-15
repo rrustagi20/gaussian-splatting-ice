@@ -15,6 +15,44 @@ from datetime import datetime
 import numpy as np
 import random
 
+def get_gradient_based_lambda_map(gt_image):
+    """
+    Computes a lambda map based on the gradient magnitude of the ground truth image.
+    Lambda is high in smooth areas (low gradient) and low in detailed areas (high gradient).
+    """
+    # Convert to grayscale - assuming gt_image is [C, H, W] and in [0, 1]
+    grayscale_image = 0.2989 * gt_image[0, :, :] + 0.5870 * gt_image[1, :, :] + 0.1140 * gt_image[2, :, :]
+    grayscale_image = grayscale_image.unsqueeze(0).unsqueeze(0)  # Add batch and channel dims for conv
+
+    # Sobel filters for edge detection
+    sobel_x = torch.tensor([[-1, 0, 1], [-2, 0, 2], [-1, 0, 1]], dtype=torch.float32, device=gt_image.device).unsqueeze(0).unsqueeze(0)
+    sobel_y = torch.tensor([[-1, -2, -1], [0, 0, 0], [1, 2, 1]], dtype=torch.float32, device=gt_image.device).unsqueeze(0).unsqueeze(0)
+
+    # Compute gradients
+    grad_x = torch.nn.functional.conv2d(grayscale_image, sobel_x, padding=1)
+    grad_y = torch.nn.functional.conv2d(grayscale_image, sobel_y, padding=1)
+
+    # Compute gradient magnitude
+    gradient_magnitude = torch.sqrt(grad_x**2 + grad_y**2).squeeze()
+
+    # Normalize the gradient magnitude to be in [0, 1]
+    grad_min = torch.min(gradient_magnitude)
+    grad_max = torch.max(gradient_magnitude)
+    if grad_max > grad_min:
+        gradient_normalized = (gradient_magnitude - grad_min) / (grad_max - grad_min)
+    else:
+        gradient_normalized = torch.zeros_like(gradient_magnitude)
+
+    # Invert the map: high gradient -> low lambda, low gradient -> high lambda
+    lambda_map = 1.0 - gradient_normalized
+    
+    # Let's scale the lambda map to be between 0.2 (for high detail) and 0.8 (for smooth areas)
+    # This ensures we always have a mix of both losses. The original paper uses lambda_dssim=0.2
+    lambda_dssim = 0.2
+    lambda_map = lambda_map * (0.8 - lambda_dssim) + lambda_dssim
+
+    return lambda_map
+
 def inverse_sigmoid(x):
     return torch.log(x/(1-x))
 
