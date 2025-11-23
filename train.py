@@ -17,6 +17,12 @@ from gaussian_renderer import render, network_gui
 import sys
 from scene import Scene, GaussianModel
 from utils.general_utils import safe_state, get_expon_lr_func, get_gradient_based_lambda_map
+from utils.gradient_aware_control import (
+    compute_gradient_map,
+    gradient_aware_density_control,
+    gradient_aware_pruning,
+    get_iterative_gamma,
+)
 import uuid
 from tqdm import tqdm
 from utils.image_utils import psnr
@@ -144,6 +150,12 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         loss_map = (1.0 - spatial_lambda) * l1_map_mono + spatial_lambda * dssim_map
         loss = loss_map.mean()
 
+        grad_importance = None
+        if opt.enable_gradient_pruning:
+            with torch.no_grad():
+                error_map = torch.abs(image.detach() - gt_image.detach())
+                grad_importance = compute_gradient_map(error_map)
+
         if iteration % 200 == 0: # Print every 200 iterations for debugging
             print(f"\n[DEBUG ITER {iteration}] Lambda Stats: min={spatial_lambda.min():.3f}, max={spatial_lambda.max():.3f}, mean={spatial_lambda.mean():.3f}")
             print(f"[DEBUG ITER {iteration}] Loss Stats: L1={l1_map_mono.mean():.5f}, dSSIM={dssim_map.mean():.5f}, Total={loss.item():.5f}")
@@ -203,10 +215,42 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
                 if iteration > opt.densify_from_iter and iteration % opt.densification_interval == 0:
                     size_threshold = 20 if iteration > opt.opacity_reset_interval else None
-                    gaussians.densify_and_prune(opt.densify_grad_threshold, 0.005, scene.cameras_extent, size_threshold, radii)
+                    if opt.enable_gradient_pruning and grad_importance is not None:
+                        gradient_aware_density_control(
+                            gaussians,
+                            viewpoint_cam,
+                            grad_importance,
+                            opt.densify_grad_threshold,
+                            opt.importance_threshold,
+                            opt.strategy_thresholds,
+                            scene.cameras_extent,
+                            radii,
+                            opt.gradient_control_subset,
+                        )
+                        gamma_iter = get_iterative_gamma(iteration, opt.iterations, opt.gamma_target)
+                        keep_mask = gradient_aware_pruning(
+                            gaussians,
+                            grad_importance,
+                            gamma_iter,
+                            viewpoint_cam,
+                            opt.gradient_control_subset,
+                        )
+                        gaussians.prune_points(~keep_mask)
+                    else:
+                        gaussians.densify_and_prune(opt.densify_grad_threshold, opt.min_opacity_prune, scene.cameras_extent, size_threshold, radii)
                 
                 if iteration % opt.opacity_reset_interval == 0 or (dataset.white_background and iteration == opt.densify_from_iter):
                     gaussians.reset_opacity()
+            elif opt.enable_gradient_pruning and grad_importance is not None and iteration % opt.densification_interval == 0:
+                gamma_iter = get_iterative_gamma(iteration, opt.iterations, opt.gamma_target)
+                keep_mask = gradient_aware_pruning(
+                    gaussians,
+                    grad_importance,
+                    gamma_iter,
+                    viewpoint_cam,
+                    opt.gradient_control_subset,
+                )
+                gaussians.prune_points(~keep_mask)
 
             # Optimizer step
             if iteration < opt.iterations:

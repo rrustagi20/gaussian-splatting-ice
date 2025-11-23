@@ -93,11 +93,29 @@ class OptimizationParams(ParamGroup):
         self.densify_from_iter = 500
         self.densify_until_iter = 15_000
         self.densify_grad_threshold = 0.0002
+        self.min_opacity_prune = 0.01
+        self.enable_gradient_pruning = False
+        self.gamma_target = 0.8
+        self.importance_threshold = 0.1
+        self.strategy_thresholds = "0.3,0.6"
+        self.gradient_control_subset = 5000
         self.depth_l1_weight_init = 1.0
         self.depth_l1_weight_final = 0.01
         self.random_background = False
         self.optimizer_type = "default"
         super().__init__(parser, "Optimization Parameters")
+
+    def extract(self, args):
+        g = super().extract(args)
+        if isinstance(g.strategy_thresholds, str):
+            try:
+                g.strategy_thresholds = [float(x.strip()) for x in g.strategy_thresholds.split(",")]
+            except Exception:
+                g.strategy_thresholds = [0.3, 0.6]
+        if len(g.strategy_thresholds) < 2:
+            g.strategy_thresholds = [0.3, 0.6]
+        g.gradient_control_subset = int(g.gradient_control_subset)
+        return g
 
 def get_combined_args(parser : ArgumentParser):
     cmdlne_string = sys.argv[1:]
